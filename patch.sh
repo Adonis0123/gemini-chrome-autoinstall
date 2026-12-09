@@ -177,6 +177,30 @@ get_chrome_version_or_unknown() {
     printf '%s' "$chrome_ver"
 }
 
+get_target_chrome_pids() {
+    local target_dir="${CHROME_USER_DATA_DIR%/}"
+    local default_dir="${HOME}/Library/Application Support/Google/Chrome"
+    local pid args
+    for pid in $(pgrep -x "Google Chrome" 2>/dev/null || true); do
+        args=$(ps -ww -p "$pid" -o args= 2>/dev/null || true)
+        [ -n "$args" ] || continue
+        case " $args " in
+            *" --user-data-dir="*|*" --user-data-dir "*)
+                case " $args " in
+                    *" --user-data-dir=${target_dir} "*|*" --user-data-dir=${target_dir}/ "*|*" --user-data-dir ${target_dir} "*|*" --user-data-dir ${target_dir}/ "*)
+                        echo "$pid"
+                        ;;
+                esac
+                ;;
+            *)
+                if [ -z "$target_dir" ] || [ "$target_dir" = "$default_dir" ]; then
+                    echo "$pid"
+                fi
+                ;;
+        esac
+    done
+}
+
 is_chrome_running() {
     if [ -n "${GEMINI_CHROME_RUNNING_FILE:-}" ] && [ -f "$GEMINI_CHROME_RUNNING_FILE" ]; then
         local val
@@ -189,7 +213,7 @@ is_chrome_running() {
         return $?
     fi
 
-    pgrep -x "Google Chrome" >/dev/null 2>&1
+    [ -n "$(get_target_chrome_pids)" ]
 }
 
 get_local_state_version() {
@@ -337,7 +361,46 @@ run_core_install() {
     fi
 
     local rc=0
-    bash "$script_to_run" || rc=$?
+    local pgrep_shim_dir=""
+    if pgrep_shim_dir=$(mktemp -d "${TMPDIR:-/tmp}/gemini-chrome-pgrep.XXXXXX" 2>/dev/null); then
+        # Scope upstream core-install.sh's `pgrep -x "Google Chrome"` to CHROME_USER_DATA_DIR
+        # so separate debug/test --user-data-dir instances (e.g. :9222) do not block patching.
+        cat > "$pgrep_shim_dir/pgrep" <<'SHIM'
+#!/usr/bin/env bash
+if [ "$#" -eq 2 ] && [ "$1" = "-x" ] && [ "$2" = "Google Chrome" ]; then
+    target_dir="${GEMINI_TARGET_USER_DATA_DIR%/}"
+    default_dir="${HOME}/Library/Application Support/Google/Chrome"
+    found=1
+    for pid in $(/usr/bin/pgrep -x "Google Chrome" 2>/dev/null || true); do
+        args=$(/bin/ps -ww -p "$pid" -o args= 2>/dev/null || true)
+        [ -n "$args" ] || continue
+        case " $args " in
+            *" --user-data-dir="*|*" --user-data-dir "*)
+                case " $args " in
+                    *" --user-data-dir=${target_dir} "*|*" --user-data-dir=${target_dir}/ "*|*" --user-data-dir ${target_dir} "*|*" --user-data-dir ${target_dir}/ "*)
+                        echo "$pid"
+                        found=0
+                        ;;
+                esac
+                ;;
+            *)
+                if [ -z "$target_dir" ] || [ "$target_dir" = "$default_dir" ]; then
+                    echo "$pid"
+                    found=0
+                fi
+                ;;
+        esac
+    done
+    exit "$found"
+fi
+exec /usr/bin/pgrep "$@"
+SHIM
+        chmod +x "$pgrep_shim_dir/pgrep"
+        GEMINI_TARGET_USER_DATA_DIR="$CHROME_USER_DATA_DIR" PATH="$pgrep_shim_dir:$PATH" bash "$script_to_run" </dev/null || rc=$?
+        rm -rf "$pgrep_shim_dir" 2>/dev/null || true
+    else
+        bash "$script_to_run" </dev/null || rc=$?
+    fi
     if [ -n "$CORE_INSTALL_TMP_FILE" ]; then
         rm -f "$CORE_INSTALL_TMP_FILE" 2>/dev/null || true
         CORE_INSTALL_TMP_FILE=""
@@ -1134,7 +1197,7 @@ cmd_watcher() {
     while is_chrome_running; do
         if [ -z "${GEMINI_CHROME_RUNNING_FILE:-}" ] && [ -z "${GEMINI_CHROME_RUNNING:-}" ] && has_real_python3; then
             local chrome_pid
-            chrome_pid=$(pgrep -x "Google Chrome" 2>/dev/null | head -n 1 || true)
+            chrome_pid=$(get_target_chrome_pids | head -n 1 || true)
             if [ -n "$chrome_pid" ]; then
                 python3 - "$chrome_pid" <<'PY' >/dev/null 2>&1 &
 import errno, select, sys

@@ -33,7 +33,7 @@ CORE_INSTALL_TMP_FILE=""
 PROCESS_NAME="gemini-chrome-autopatch"
 LAUNCH_EXECUTABLE="${SCRIPT_DIR}/${PROCESS_NAME}"
 NEEDS_PATCH_CHROME_VERSION=""
-PLIST_VERSION="2"
+PLIST_VERSION="3"
 REPO="Adonis0123/gemini-chrome-autoinstall"
 BRANCH="master"
 RAW_BASE="${GEMINI_RAW_BASE:-https://raw.githubusercontent.com/$REPO/$BRANCH}"
@@ -893,7 +893,7 @@ EOF
 		</dict>
 	</dict>
 	<key>ThrottleInterval</key>
-	<integer>60</integer>
+	<integer>1800</integer>
 	<key>AbandonProcessGroup</key>
 	<true/>
 	<key>StandardErrorPath</key>
@@ -1097,6 +1097,16 @@ check_self_update() {
     log "Self-updated from $local_ver to $remote_ver"
 }
 
+has_real_python3() {
+    local py
+    py=$(command -v python3 2>/dev/null) || return 1
+    # On macOS without Xcode CLT, /usr/bin/python3 is a stub that opens an install dialog.
+    if [ "$py" = "/usr/bin/python3" ] && ! xcode-select -p >/dev/null 2>&1; then
+        return 1
+    fi
+    return 0
+}
+
 cmd_watcher() {
     local pid_file="$WATCHER_PID_FILE"
     if is_watcher_running; then
@@ -1107,17 +1117,66 @@ cmd_watcher() {
     local my_ts
     my_ts=$(date +%s)
     echo "$$ $my_ts" > "$pid_file"
-    trap 'rm -f "$pid_file"' EXIT
+
+    local wait_child_pid=""
+    cleanup_watcher() {
+        if [ -n "${wait_child_pid:-}" ]; then
+            kill "$wait_child_pid" 2>/dev/null || true
+            wait_child_pid=""
+        fi
+        rm -f "$pid_file"
+    }
+    trap 'cleanup_watcher' EXIT
+    trap 'cleanup_watcher; exit 0' TERM INT
 
     log "Watcher started (PID=$$), waiting for Chrome to close..."
 
     while is_chrome_running; do
-        sleep 3
+        if [ -z "${GEMINI_CHROME_RUNNING_FILE:-}" ] && [ -z "${GEMINI_CHROME_RUNNING:-}" ] && has_real_python3; then
+            local chrome_pid
+            chrome_pid=$(pgrep -x "Google Chrome" 2>/dev/null | head -n 1 || true)
+            if [ -n "$chrome_pid" ]; then
+                python3 - "$chrome_pid" <<'PY' >/dev/null 2>&1 &
+import errno, select, sys
+pid = int(sys.argv[1])
+kq = select.kqueue()
+try:
+    ev = select.kevent(
+        pid,
+        filter=select.KQ_FILTER_PROC,
+        flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+        fflags=select.KQ_NOTE_EXIT,
+    )
+    kq.control([ev], 1, None)
+except OSError as exc:
+    if exc.errno != errno.ESRCH:
+        sys.exit(2)
+finally:
+    kq.close()
+PY
+                wait_child_pid=$!
+                local py_rc=0
+                wait "$wait_child_pid" 2>/dev/null || py_rc=$?
+                wait_child_pid=""
+                if [ "$py_rc" -eq 0 ]; then
+                    # Allow Chrome brief time to finish flushing Local State before re-checking.
+                    sleep 0.2 &
+                    wait_child_pid=$!
+                    wait "$wait_child_pid" 2>/dev/null || true
+                    wait_child_pid=""
+                    continue
+                fi
+            fi
+        fi
+        sleep 3 &
+        wait_child_pid=$!
+        wait "$wait_child_pid" 2>/dev/null || true
+        wait_child_pid=""
     done
 
     log "Watcher: Chrome closed, triggering reconcile."
     rm -f "$pid_file"
-    trap - EXIT
+    trap - EXIT TERM INT
 
     NEEDS_PATCH_CHROME_VERSION="$(get_chrome_version_or_unknown)"
     reconcile_patch_state "watcher" || true
@@ -1148,6 +1207,10 @@ cmd_retry() {
     fi
     ensure_plists_current
 
+    if is_chrome_running && is_watcher_running; then
+        return 0
+    fi
+
     log "Retry: pending install found."
     NEEDS_PATCH_CHROME_VERSION="$(get_chrome_version_or_unknown)"
 
@@ -1155,10 +1218,6 @@ cmd_retry() {
     pending_patch_reason=$(get_pending_patch_reason)
 
     if is_chrome_running; then
-        if is_watcher_running; then
-            log "Retry: watcher already active, skipping."
-            return 0
-        fi
         upsert_pending_record "blocked" "$pending_patch_reason"
         write_last_result "blocked" "$pending_patch_reason" "${NEEDS_PATCH_CHROME_VERSION:-unknown}" "Will auto-fix after Chrome closes"
         spawn_watcher

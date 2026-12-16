@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Bug Fixes
 
+- *(macos)* Watch Chrome exit via kqueue and throttle retry launches([f633a12](https://github.com/Adonis0123/gemini-chrome-autoinstall/commit/f633a12582d0b6797b442ee136558fe86756badb))
+- *(macos)* Scope Chrome process checks to CHROME_USER_DATA_DIR([798ef03](https://github.com/Adonis0123/gemini-chrome-autoinstall/commit/798ef03e56ba467d011b0be6b40aa55f306a8cfc))
+## [0.6.10] - 2026-11-26
+
+### Bug Fixes
+
 - Allow missing permanent consistency country when V2 seeds exist([def9a91](https://github.com/Adonis0123/gemini-chrome-autoinstall/commit/def9a91da419a66733cf933f74a4403c5720f69e))
 ## [0.6.9] - 2026-11-23
 
